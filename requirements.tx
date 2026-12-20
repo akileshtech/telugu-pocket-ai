@@ -1,0 +1,5 @@
+flask
+gunicorn
+google-genai
+edge-tts
+pydub
