@@ -13,8 +13,8 @@ client = genai.Client(
     http_options={"api_version": "v1beta"},
 )
 
-# If gemini-live-1 is busy or unavailable, try "gemini-3.8-live"
 LIVE_MODEL = "gemini-live-1"
+OUT_CHUNK_BYTES = 2048  # Even-aligned, ESP32 WebSockets-safe chunk size
 
 
 @app.get("/")
@@ -32,8 +32,10 @@ async def safe_send_text(ws: WebSocket, msg: str):
 async def run_one_turn(ws: WebSocket) -> bool:
     """Handle one press-and-hold utterance; return False if ESP32 disconnected."""
     audio_q: asyncio.Queue = asyncio.Queue()
+    end_or_cancel = asyncio.Event()
     disconnected = False
     cancelled = False
+    turn_finished = False
     bytes_total = 0
 
     async def read_from_esp32():
@@ -42,6 +44,7 @@ async def run_one_turn(ws: WebSocket) -> bool:
             msg = await ws.receive()
             if msg["type"] == "websocket.disconnect":
                 disconnected = True
+                end_or_cancel.set()
                 await audio_q.put(("DISCONNECT", None))
                 return
             data = msg.get("bytes")
@@ -52,10 +55,12 @@ async def run_one_turn(ws: WebSocket) -> bool:
             elif text == "CANCEL":
                 print(f"CANCEL received ({bytes_total} bytes)")
                 cancelled = True
+                end_or_cancel.set()
                 await audio_q.put(("CANCEL", None))
                 return
             elif text == "END":
                 print(f"END received ({bytes_total} bytes)")
+                end_or_cancel.set()
                 await audio_q.put(("END", bytes_total))
                 return
 
@@ -78,19 +83,42 @@ async def run_one_turn(ws: WebSocket) -> bool:
                 while True:
                     kind, payload = await audio_q.get()
                     if kind == "AUDIO":
-                        await session.send_realtime_input(
-                            audio=types.Blob(data=payload, mime_type="audio/pcm;rate=16000")
-                        )
+                        if not turn_finished:
+                            await session.send_realtime_input(
+                                audio=types.Blob(data=payload, mime_type="audio/pcm;rate=16000")
+                            )
                     elif kind == "END":
-                        if payload and payload > 0:
+                        if not turn_finished and payload and payload > 0:
                             await session.send_realtime_input(audio_stream_end=True)
                         return
                     elif kind in ("CANCEL", "DISCONNECT"):
                         return
 
             async def forward_reply():
-                sent_first = False
-                got_complete = False
+                nonlocal turn_finished
+                early_buf = bytearray()
+                pcm_carry = b""
+                bytes_out = 0
+                early_bytes = 0
+                raw_chunks = 0
+                max_raw = 0
+
+                async def flush_bytes(data: bytes):
+                    nonlocal pcm_carry, bytes_out
+                    if not data or cancelled or disconnected:
+                        return
+                    pcm_carry += data
+                    # Keep 16-bit PCM sample alignment (always send even byte counts)
+                    even_len = len(pcm_carry) - (len(pcm_carry) % 2)
+                    for i in range(0, even_len, OUT_CHUNK_BYTES):
+                        if cancelled or disconnected:
+                            return
+                        chunk = pcm_carry[i:i + OUT_CHUNK_BYTES]
+                        await ws.send_bytes(chunk)
+                        bytes_out += len(chunk)
+                        await asyncio.sleep(0.005)
+                    pcm_carry = pcm_carry[even_len:]
+
                 async for response in session.receive():
                     if cancelled or disconnected:
                         return
@@ -98,18 +126,53 @@ async def run_one_turn(ws: WebSocket) -> bool:
                     if sc and sc.model_turn:
                         for part in sc.model_turn.parts:
                             if part.inline_data and part.inline_data.data:
-                                if not sent_first:
-                                    print(f"First reply chunk: {len(part.inline_data.data)} bytes")
-                                    sent_first = True
-                                await ws.send_bytes(part.inline_data.data)
+                                data = part.inline_data.data
+                                raw_chunks += 1
+                                if len(data) > max_raw:
+                                    max_raw = len(data)
+                                if raw_chunks <= 3:
+                                    print(f"Gemini chunk #{raw_chunks}: {len(data)} bytes")
+                                if not end_or_cancel.is_set():
+                                    early_bytes += len(data)
+                                    early_buf.extend(data)
+                                else:
+                                    if early_buf:
+                                        buffered = bytes(early_buf)
+                                        early_buf.clear()
+                                        await flush_bytes(buffered)
+                                    await flush_bytes(data)
+
                     if sc and sc.turn_complete:
-                        got_complete = True
-                        print("Reply DONE")
-                        await safe_send_text(ws, "DONE")
+                        turn_finished = True
+                        if not end_or_cancel.is_set():
+                            await end_or_cancel.wait()
+                        if cancelled or disconnected:
+                            return
+                        if early_buf:
+                            buffered = bytes(early_buf)
+                            early_buf.clear()
+                            await flush_bytes(buffered)
+                        print(
+                            f"Reply DONE: sent {bytes_out} bytes "
+                            f"(raw_chunks={raw_chunks}, max_raw={max_raw}, early={early_bytes})"
+                        )
+                        if bytes_out == 0:
+                            await safe_send_text(ws, "ERR:Empty Gemini reply")
+                        else:
+                            await safe_send_text(ws, "DONE")
                         return
-                if not got_complete and not cancelled and not disconnected:
-                    print("Gemini ended without turn_complete")
-                    await safe_send_text(ws, "ERR:Empty Gemini reply")
+
+                if not cancelled and not disconnected:
+                    if early_buf and end_or_cancel.is_set():
+                        buffered = bytes(early_buf)
+                        early_buf.clear()
+                        await flush_bytes(buffered)
+                    if bytes_out == 0:
+                        print("Gemini ended without audio")
+                        await safe_send_text(ws, "ERR:Empty Gemini reply")
+                    else:
+                        print(f"Gemini ended without turn_complete, sent {bytes_out} bytes")
+                        await safe_send_text(ws, "DONE")
 
             fwd_in = asyncio.create_task(forward_audio())
             fwd_out = asyncio.create_task(forward_reply())
