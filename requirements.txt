@@ -1,5 +1,4 @@
-flask
-gunicorn
+fastapi
+uvicorn[standard]
 google-genai
-edge-tts
-pydub
+websockets
