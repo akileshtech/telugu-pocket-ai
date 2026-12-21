@@ -12,10 +12,9 @@ app = FastAPI()
 
 client = genai.Client(api_key=os.environ["GEMINI_API_KEY"])
 
-# Tries first model; automatically falls back to the second on 503/quota errors
 MODELS = ["gemini-2.5-flash", "gemini-3.8-flash"]
-OUT_CHUNK_BYTES = 2048  # Even-aligned, ESP32 WebSockets-safe chunk size
-MAX_AUDIO_BYTES = 1024 * 1024  # ~32 seconds at 16 kHz 16-bit mono
+OUT_CHUNK_BYTES = 1024  # 32 ms of 16 kHz 16-bit mono PCM (ESP32-friendly)
+MAX_AUDIO_BYTES = 1024 * 1024
 
 TELUGU_VOICE = "te-IN-ShrutiNeural"
 ENGLISH_VOICE = "en-IN-NeerjaNeural"
@@ -37,7 +36,7 @@ def pcm_to_wav(pcm_bytes: bytes, sample_rate: int = 16000) -> bytes:
     buf = io.BytesIO()
     with wave.open(buf, "wb") as wf:
         wf.setnchannels(1)
-        wf.setsampwidth(2)  # 16-bit PCM
+        wf.setsampwidth(2)
         wf.setframerate(sample_rate)
         wf.writeframes(pcm_bytes)
     return buf.getvalue()
@@ -73,15 +72,14 @@ def ask_gemini_sync(wav_bytes: bytes) -> str:
 
 
 def pick_voice(text: str) -> str:
-    # Use Telugu voice if the reply contains Telugu Unicode characters
     if any("\u0c00" <= ch <= "\u0c7f" for ch in text):
         return TELUGU_VOICE
     return ENGLISH_VOICE
 
 
-async def text_to_pcm_24k(text: str) -> bytes:
+async def text_to_pcm_16k(text: str) -> bytes:
     voice = pick_voice(text)
-    communicate = edge_tts.Communicate(text, voice, rate="+10%")
+    communicate = edge_tts.Communicate(text, voice, rate="+5%")
     mp3_data = bytearray()
     async for chunk in communicate.stream():
         if chunk.get("type") == "audio" and chunk.get("data"):
@@ -94,9 +92,10 @@ async def text_to_pcm_24k(text: str) -> bytes:
         "-hide_banner",
         "-loglevel", "error",
         "-i", "pipe:0",
+        "-af", "volume=0.65",  # Reduces MAX98357A clipping/crackling
         "-f", "s16le",
         "-acodec", "pcm_s16le",
-        "-ar", "24000",
+        "-ar", "16000",        # Matches ESP32 speaker sample rate
         "-ac", "1",
         "pipe:1",
         stdin=asyncio.subprocess.PIPE,
@@ -111,7 +110,6 @@ async def text_to_pcm_24k(text: str) -> bytes:
 
 
 async def run_one_turn(ws: WebSocket) -> bool:
-    """Collect PCM until END, run Flash + edge-tts, stream 24 kHz PCM back."""
     pcm_in = bytearray()
     while True:
         msg = await ws.receive()
@@ -136,13 +134,18 @@ async def run_one_turn(ws: WebSocket) -> bool:
     try:
         wav_bytes = pcm_to_wav(bytes(pcm_in), sample_rate=16000)
         reply_text = await asyncio.to_thread(ask_gemini_sync, wav_bytes)
-        pcm_out = await text_to_pcm_24k(reply_text)
+        pcm_out = await text_to_pcm_16k(reply_text)
 
-        # Keep 16-bit PCM sample alignment (even byte count)
         even_len = len(pcm_out) - (len(pcm_out) % 2)
+        sent_chunks = 0
         for i in range(0, even_len, OUT_CHUNK_BYTES):
             await ws.send_bytes(pcm_out[i:i + OUT_CHUNK_BYTES])
-            await asyncio.sleep(0.012)  # Smooth pacing for ESP32
+            sent_chunks += 1
+            # Fill ESP32 pre-buffer fast, then pace gently ahead of real-time
+            if sent_chunks <= 8:
+                await asyncio.sleep(0.005)
+            else:
+                await asyncio.sleep(0.025)
 
         print(f"Reply DONE: sent {even_len} bytes")
         await safe_send_text(ws, "DONE")
